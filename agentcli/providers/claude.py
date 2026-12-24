@@ -9,12 +9,14 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import uuid
 from contextlib import aclosing
 from typing import AsyncIterator
 from ..launchers import prepare_subprocess_command
+from ..prompt_guard import neutralize_at, restore_at
 from ..auth import AuthProfileError
 from ..auth_context import current_auth_profile, configured_health
 
@@ -94,6 +96,31 @@ def _emit_invoke_debug(cmd: list[str], rc, latency_ms: int, stderr: str,
                       session_id=sid, path=path, phase=phase)
 
 
+_RESTRICTED_SUPPORT: dict[str, bool] = {}
+
+
+def restricted_supported(binary: str) -> bool:
+    """Whether this claude binary knows ``--restricted`` (cached per path).
+
+    Older CLIs reject unknown options, so the flag is added only when
+    ``--help`` lists it. The ``@`` neutralization never depends on this.
+    """
+    cached = _RESTRICTED_SUPPORT.get(binary)
+    if cached is None:
+        try:
+            result = subprocess.run(
+                prepare_subprocess_command([binary, "--help"]),
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            cached = b"--restricted" in (result.stdout or b"")
+        except (OSError, subprocess.SubprocessError):
+            cached = False
+        if not cached:
+            logger.warning("claude CLI 가 --restricted 를 지원하지 않는다 — "
+                           "@ 무력화만 적용한다 (%s)", binary)
+        _RESTRICTED_SUPPORT[binary] = cached
+    return cached
+
+
 def _materialize_system_prompt(system_text: str) -> tuple[str, str]:
     """system 블록 전달 방식 결정 — ``(argv 텍스트, 임시 파일 경로)`` 중 하나만 채운다.
 
@@ -163,7 +190,8 @@ class ClaudeProvider(LLMProvider):
                  effort: str | None = None,
                  thinking: str | None = None,
                  oauth_token: str | None = None,
-                 exclude_dynamic_system_prompt: bool = False):
+                 exclude_dynamic_system_prompt: bool = False,
+                 untrusted_input: bool = False):
         """
         Args:
             permission_mode: `default`, `acceptEdits`, `plan`, `bypassPermissions` 중 하나.
@@ -248,6 +276,21 @@ class ClaudeProvider(LLMProvider):
                 즉시 실패한다(2.1.229 지원 확인, 하한 버전 미상). 트레이드
                 오프: 환경 컨텍스트가 user 메시지로 이동해 지시 가중치가
                 소폭 낮아질 수 있다. 기본 False.
+            untrusted_input: 외부(웹 사용자 등) 글을 프롬프트로 넘기는 서비스용.
+                Claude CLI 는 프롬프트의 ``@경로`` 를 만나면 도구가 꺼져 있어도
+                그 파일 내용을 붙인다(2.1.356 실측, ``--tools ""``/
+                ``--safe-mode`` 로도 막히지 않음). True 면 (1) 프롬프트(대화
+                이력 직렬화 포함)의 ``@`` 를 전각 ``＠`` 로 바꿔 첨부를 막고,
+                (2) CLI 가 지원하면 ``--restricted`` 를 붙이고, (3) 빌트인
+                툴은 ``allowed_tools`` 로 명시한 것만 남기며(없으면
+                ``--tools ""`` — ``--restricted`` 아래서도 Read 가 작업 폴더
+                파일을 읽음, 2.1.356 실측), (4) 기본
+                ``bypassPermissions`` 는 ``default`` 로 내린다(``--restricted``
+                가 bypass 를 거부함). 호출 시 ``permission_mode=
+                "bypassPermissions"`` 를 명시하면 ValueError. 응답의 ``＠`` 는
+                ``@`` 로 되돌린다(메일 주소). system 프롬프트는 호스트가 쓴
+                신뢰 입력으로 보고 바꾸지 않는다. 기본 False(개발용 파일 첨부
+                유지).
             oauth_token: agentcli 가 관리하는 claude OAuth 토큰 기본값(issue #36).
                 지정하면 호출마다 subprocess env 에 ``CLAUDE_CODE_OAUTH_TOKEN``
                 으로 주입해, ``~/.claude`` 가 read-only 로 마운트된 headless/
@@ -273,6 +316,24 @@ class ClaudeProvider(LLMProvider):
             self.provider_id, effort, thinking)
         self._oauth_token = oauth_token
         self._exclude_dynamic_system_prompt = exclude_dynamic_system_prompt
+        # Outside text must not reach the CLI's @file attachment.
+        self._untrusted_input = bool(untrusted_input)
+
+    def _resolve_untrusted(self, untrusted_input: bool | None,
+                           permission_mode: str | None) -> bool:
+        """Effective untrusted flag; an explicit per-call bypass conflicts."""
+        use = self._untrusted_input if untrusted_input is None else bool(untrusted_input)
+        if use and permission_mode == "bypassPermissions":
+            raise ValueError("untrusted_input cannot be combined with "
+                             "permission_mode='bypassPermissions' "
+                             "(--restricted refuses bypass)")
+        return use
+
+    async def _prime_restricted_support(self) -> None:
+        """Run the one-time ``--help`` probe off the event loop."""
+        binary = self._find_binary()
+        if binary and binary not in _RESTRICTED_SUPPORT:
+            await asyncio.to_thread(restricted_supported, binary)
 
     @staticmethod
     def _mcp_args(mcp_config: dict | str) -> list[str]:
@@ -502,7 +563,8 @@ class ClaudeProvider(LLMProvider):
                    prompt_via_stdin: bool = False,
                    append_system_prompt: str = "",
                    append_system_prompt_file: str = "",
-                   exclude_dynamic_system_prompt: bool | None = None) -> tuple[list[str] | None, str]:
+                   exclude_dynamic_system_prompt: bool | None = None,
+                   untrusted_input: bool = False) -> tuple[list[str] | None, str]:
         """CLI 명령어와 사용한 session_id 반환. (None, "") 이면 바이너리 없음.
 
         permission_mode/allowed_tools/disallowed_tools/mcp_config/env/lean/
@@ -528,6 +590,10 @@ class ClaudeProvider(LLMProvider):
             return None, ""
 
         pmode = permission_mode or self._permission_mode
+        if untrusted_input and pmode == "bypassPermissions":
+            # --restricted refuses bypass; the default mode lets -p deny
+            # anything that would need approval.
+            pmode = "default"
         atools = allowed_tools if allowed_tools is not None else self._allowed_tools
         dtools = (disallowed_tools if disallowed_tools is not None
                   else self._disallowed_tools)
@@ -571,6 +637,8 @@ class ClaudeProvider(LLMProvider):
             cmd += ["--model", model]
         if reasoning_args:
             cmd += reasoning_args
+        if untrusted_input and restricted_supported(bin_path):
+            cmd.append("--restricted")
         if tier == "lean":
             # 단일 completion 경량 모드: 커스터마이즈(CLAUDE.md/skills/plugins/
             # hooks/MCP/custom agents 등) 와 빌트인 툴을 끊어 호출당 하네스 부팅
@@ -627,6 +695,12 @@ class ClaudeProvider(LLMProvider):
                 if strict_mcp_config:
                     cmd.append("--strict-mcp-config")
 
+        if untrusted_input and "--tools" not in cmd:
+            # --restricted still lets the file tools read the working folder
+            # (verified on 2.1.356): keep only built-ins the caller named.
+            builtins = [t for t in (atools or []) if not t.startswith("mcp__")]
+            cmd += ["--tools", ",".join(builtins)]
+
         # 저장된 session_id 가 있으면 `--resume` 으로 재개 (전 플랫폼; stdin 이 항상
         # EOF 라 #4 데드락 없음 — issue #27). 없으면 새 식별자를 부여한다.
         if session_id and self.supports_sessions:
@@ -669,11 +743,15 @@ class ClaudeProvider(LLMProvider):
                effort: str | None = None,
                thinking: str | None = None,
                oauth_token: str | None = None,
-               exclude_dynamic_system_prompt: bool | None = None) -> LLMResponse:
+               exclude_dynamic_system_prompt: bool | None = None,
+               untrusted_input: bool | None = None) -> LLMResponse:
         # issue #51: system 메시지는 ``-p`` 평탄화 대신 실제
         # ``--append-system-prompt`` 계열 플래그로 격리한다.
         system_text, chat_messages = split_system_messages(messages)
         prompt = build_session_prompt(chat_messages)
+        use_untrusted = self._resolve_untrusted(untrusted_input, permission_mode)
+        if use_untrusted:
+            prompt = neutralize_at(prompt)
         use_debug = self._debug if debug is None else debug
         dbg_path = self._debug_log_path if debug_log_path is None else debug_log_path
         reasoning_args, reasoning = self._reasoning_flags(effort, thinking)
@@ -696,7 +774,8 @@ class ClaudeProvider(LLMProvider):
                 reasoning_args=reasoning_args, prompt_via_stdin=use_stdin,
                 append_system_prompt=sys_argv,
                 append_system_prompt_file=sys_file,
-                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt)
+                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt,
+                untrusted_input=use_untrusted)
             if cmd is None:
                 logger.error("Claude CLI를 찾을 수 없습니다")
                 return LLMResponse(content="", provider=self.provider_id, model=model,
@@ -765,7 +844,8 @@ class ClaudeProvider(LLMProvider):
                     debug_log_path=debug_log_path,
                     effort=effort, thinking=thinking,
                     oauth_token=oauth_token,
-                    exclude_dynamic_system_prompt=exclude_dynamic_system_prompt)
+                    exclude_dynamic_system_prompt=exclude_dynamic_system_prompt,
+                    untrusted_input=untrusted_input)
         content, tokens, err, error_type = _parse_claude_result(stdout_txt)
         if rc != 0 and not err:
             err = stderr_txt.strip()[:300] or f"exit={rc}"
@@ -777,7 +857,8 @@ class ClaudeProvider(LLMProvider):
         tokens.prompt_tokens_reliable = False
         tokens.prompt_tokens_source = "claude_cli_reported"
         resp = LLMResponse(
-            content=content if not err else "",
+            content=((restore_at(content) if use_untrusted else content)
+                     if not err else ""),
             provider=self.provider_id, model=model,
             tokens=tokens, latency_ms=latency,
             raw_stderr=stderr_txt, session_id=used_sid,
@@ -805,10 +886,15 @@ class ClaudeProvider(LLMProvider):
                            effort: str | None = None,
                            thinking: str | None = None,
                            oauth_token: str | None = None,
-                           exclude_dynamic_system_prompt: bool | None = None) -> LLMResponse:
+                           exclude_dynamic_system_prompt: bool | None = None,
+                           untrusted_input: bool | None = None) -> LLMResponse:
         # issue #51: invoke() 와 동일 — system 은 실제 플래그로 격리.
         system_text, chat_messages = split_system_messages(messages)
         prompt = build_session_prompt(chat_messages)
+        use_untrusted = self._resolve_untrusted(untrusted_input, permission_mode)
+        if use_untrusted:
+            prompt = neutralize_at(prompt)
+            await self._prime_restricted_support()
         use_debug = self._debug if debug is None else debug
         dbg_path = self._debug_log_path if debug_log_path is None else debug_log_path
         reasoning_args, reasoning = self._reasoning_flags(effort, thinking)
@@ -828,7 +914,8 @@ class ClaudeProvider(LLMProvider):
                 reasoning_args=reasoning_args, prompt_via_stdin=use_stdin,
                 append_system_prompt=sys_argv,
                 append_system_prompt_file=sys_file,
-                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt)
+                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt,
+                untrusted_input=use_untrusted)
             if cmd is None:
                 logger.error("Claude CLI를 찾을 수 없습니다")
                 return LLMResponse(content="", provider=self.provider_id, model=model,
@@ -892,7 +979,8 @@ class ClaudeProvider(LLMProvider):
                     debug_log_path=debug_log_path,
                     effort=effort, thinking=thinking,
                     oauth_token=oauth_token,
-                    exclude_dynamic_system_prompt=exclude_dynamic_system_prompt)
+                    exclude_dynamic_system_prompt=exclude_dynamic_system_prompt,
+                    untrusted_input=untrusted_input)
         stderr_txt = stderr_b.decode("utf-8", errors="replace")
         content, tokens, err, error_type = _parse_claude_result(
             stdout_b.decode("utf-8", errors="replace"))
@@ -904,7 +992,8 @@ class ClaudeProvider(LLMProvider):
         tokens.prompt_tokens_reliable = False
         tokens.prompt_tokens_source = "claude_cli_reported"
         resp = LLMResponse(
-            content=content if not err else "",
+            content=((restore_at(content) if use_untrusted else content)
+                     if not err else ""),
             provider=self.provider_id, model=model,
             tokens=tokens, latency_ms=latency,
             raw_stderr=stderr_txt, session_id=used_sid,
@@ -935,7 +1024,8 @@ class ClaudeProvider(LLMProvider):
                            effort: str | None = None,
                            thinking: str | None = None,
                            oauth_token: str | None = None,
-                           exclude_dynamic_system_prompt: bool | None = None) -> AsyncIterator[StreamChunk]:
+                           exclude_dynamic_system_prompt: bool | None = None,
+                           untrusted_input: bool | None = None) -> AsyncIterator[StreamChunk]:
         """Claude Code `--output-format stream-json` 기반 스트리밍.
 
         공통 readline/timeout/cleanup 골격은 ``LLMProvider._run_stream_template``
@@ -951,6 +1041,10 @@ class ClaudeProvider(LLMProvider):
         # issue #51: invoke() 와 동일 — system 은 실제 플래그로 격리.
         system_text, chat_messages = split_system_messages(messages)
         prompt = build_session_prompt(chat_messages)
+        use_untrusted = self._resolve_untrusted(untrusted_input, permission_mode)
+        if use_untrusted:
+            prompt = neutralize_at(prompt)
+            await self._prime_restricted_support()
         use_debug = self._debug if debug is None else debug
         dbg_path = self._debug_log_path if debug_log_path is None else debug_log_path
         use_partial = (self._partial_messages if partial_messages is None
@@ -994,7 +1088,8 @@ class ClaudeProvider(LLMProvider):
                     prompt_via_stdin=use_stdin,
                     append_system_prompt=sys_argv,
                     append_system_prompt_file=sys_file,
-                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt)
+                exclude_dynamic_system_prompt=exclude_dynamic_system_prompt,
+                untrusted_input=use_untrusted)
                 if cmd is None:
                     yield StreamChunk(type="error", content="Claude CLI not found")
                     return
@@ -1023,6 +1118,9 @@ class ClaudeProvider(LLMProvider):
                             retry_stale = True
                             break
                         emitted = True
+                        if use_untrusted and chunk.content and \
+                                chunk.type in ("text", "thinking", "done"):
+                            chunk.content = restore_at(chunk.content)
                         yield chunk
                 if not retry_stale:
                     return

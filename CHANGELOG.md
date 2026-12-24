@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.7
+
+### Security
+- **Claude `untrusted_input` blocks `@<path>` file attachment from outside
+  text.** Claude Code attaches any `@<path>` in a prompt before the model runs,
+  even with `--tools ""`/`--safe-mode` (2.1.356). With the option on, every
+  `@` in the prompt (history included) becomes `＠` (U+FF20), `--restricted` is
+  added when supported, built-in tools are limited to those named in
+  `allowed_tools`, the default `bypassPermissions` becomes `default`, and `＠`
+  in answers is restored. Covers `invoke`, `invoke_async`, `stream_async` and
+  warm `send`/`stream`. Off by default; registered as a security option so
+  other providers and fallback fail closed.
+
 ## unreleased
 
 ### Fixed

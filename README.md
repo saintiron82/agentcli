@@ -147,7 +147,7 @@ transcripts.
 pip install agentcli-py
 
 # Until then, install directly from the public GitHub repository:
-pip install "agentcli-py @ git+https://github.com/saintiron82/agentcli.git@v0.7.6"
+pip install "agentcli-py @ git+https://github.com/saintiron82/agentcli.git@v0.7.7"
 
 # For local development:
 pip install -e /path/to/agentcli
@@ -670,6 +670,50 @@ registry.register(KiroProvider(
 ))
 ```
 
+### Untrusted input (claude, v0.7.7)
+
+Claude Code attaches the contents of any `@<path>` in a prompt **before the
+model runs**, even with every tool disabled (`--tools ""`) and under
+`--safe-mode` (verified on Claude Code 2.1.356). agentcli forwards prompt text
+as is, so a service that passes outside text (web users, mail, documents) to
+Claude lets that text read files on the server: `@/etc/passwd`,
+`@"C:\path with spaces\secret.txt"` or `@notes.txt` in the working folder.
+
+Turn on `untrusted_input` for such services. It is off by default, so local
+development keeps `@file` attachment.
+
+```python
+provider = ClaudeProvider(untrusted_input=True)          # constructor default
+client.chat(text, provider="claude",
+            provider_options={"untrusted_input": True})   # or per call
+session = await open_warm(untrusted_input=True)           # warm sessions
+```
+
+When it is on:
+
+- Every `@` in the prompt, including host-injected history serialized into
+  it, becomes the full-width `＠` (U+FF20), so the CLI attaches nothing. This
+  is the main defense and works on every CLI version.
+- `--restricted` is added when the installed CLI lists it in `--help`.
+  Older CLIs get the substitution only, with a warning.
+- Built-in tools are limited to those named in `allowed_tools`; with none,
+  `--tools ""`. `--restricted` alone still let the `Read` tool open files in
+  the working folder (verified on 2.1.356). MCP tools named in
+  `allowed_tools` are kept.
+- The default `bypassPermissions` becomes `default`, because `--restricted`
+  refuses bypass. Passing `permission_mode="bypassPermissions"` together with
+  the option raises `ValueError`.
+- `＠` in answers is turned back into `@`, so e-mail addresses read normally
+  (`text`, `thinking` and `done` chunks, `LLMResponse.content`, warm
+  `send`/`stream`; raw warm `stream_events` are left as received).
+- System prompts and `AgentProfile` instructions are host-written and are not
+  changed.
+- Only Claude supports the option. Passing it to another provider fails
+  closed, and fallback does not switch to a provider without it. `codex exec`
+  (0.167.2) showed no `@path` attachment, but its tools and MCP servers can
+  still read files; restrict them separately. Copilot and Kiro were not
+  verified.
+
 ### Call-time provider options (MCP & permissions)
 
 The constructor flags above are fixed per provider instance. To switch tools /
@@ -994,6 +1038,7 @@ The test suite covers session routing, async/streaming parity, alias resolution,
 
 ## Status
 
+- **0.7.7** — `untrusted_input` for Claude: blocks `@<path>` file attachment from outside text (see [Untrusted input](#untrusted-input-claude-v077)).
 - **0.7.6** — security hardening, service authentication isolation, session and stream lifecycle repairs, and structured CLI failure preservation (#81/#82).
 - **0.7.5** — account quota lookup, structured output, and modern Codex CLI compatibility.
 
@@ -1012,6 +1057,7 @@ The test suite covers session routing, async/streaming parity, alias resolution,
 - Korean README: [README.ko.md](README.ko.md)
 - Product positioning: [docs/positioning.md](docs/positioning.md) / [docs/positioning.ko.md](docs/positioning.ko.md)
 - Release checklist: [docs/release.md](docs/release.md) / [docs/release.ko.md](docs/release.ko.md)
+- v0.7.7 release note: [docs/releases/v0.7.7.md](docs/releases/v0.7.7.md) / [docs/releases/v0.7.7.ko.md](docs/releases/v0.7.7.ko.md)
 - v0.7.6 release note: [docs/releases/v0.7.6.md](docs/releases/v0.7.6.md) / [docs/releases/v0.7.6.ko.md](docs/releases/v0.7.6.ko.md)
 - Security hardening: [docs/security-hardening.md](docs/security-hardening.md) / [docs/security-hardening.ko.md](docs/security-hardening.ko.md)
 - Operating runbook: [docs/operations.md](docs/operations.md) / [docs/operations.ko.md](docs/operations.ko.md)
