@@ -143,6 +143,7 @@ _SECURITY_OPTIONS = frozenset({
     "approval_policy", "mcp_config", "strict_mcp_config", "lean", "isolated",
     "env", "trust_all", "trust_tools", "allow_file_reads", "allow_file_writes",
     "allow_all_tools", "available_tools", "allow_all_paths", "add_dirs", "oauth_token",
+    "untrusted_input",
 })
 _RESERVED_OPTIONS = frozenset({
     "messages", "model", "timeout", "session_id", "cwd", "alias", "resume_by_alias",
@@ -183,6 +184,7 @@ def _fallback_preserves_policy(primary, candidate, options: dict | None) -> bool
         or getattr(primary, "_allow_file_writes", True) is False
         or getattr(primary, "_approval_policy", None) is not None
         or getattr(primary, "_oauth_token", None) is not None
+        or getattr(primary, "_untrusted_input", False) is True
         or environment in ("explicit", "isolated", "lean")
     )
     if not explicit and not restricted:

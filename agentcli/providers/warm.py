@@ -76,7 +76,8 @@ from ..auth import AuthProfile, AuthProfileError
 from ..auth_context import auth_scope
 
 from ..types import StreamChunk
-from .claude import NONESSENTIAL_TRAFFIC_ENV_VAR
+from .claude import NONESSENTIAL_TRAFFIC_ENV_VAR, restricted_supported
+from ..prompt_guard import neutralize_at, restore_at
 
 # 상주 프로세스를 stream-json 입출력 모드로 띄우는 데 필요한 플래그.
 # --verbose 는 선택이 아니라 CLI 가 강제한다(모듈 docstring 참고).
@@ -114,11 +115,24 @@ def build_warm_cmd(*, binary: str,
                    model: str = "",
                    append_system_prompt: str = "",
                    resume_session_id: str = "",
-                   extra_args: tuple[str, ...] = ()) -> list[str]:
-    """상주 프로세스 기동 argv."""
+                   extra_args: tuple[str, ...] = (),
+                   untrusted_input: bool = False) -> list[str]:
+    """상주 프로세스 기동 argv.
+
+    ``untrusted_input`` 이면 bypass 를 ``default`` 로 내리고, CLI 가 지원하면
+    ``--restricted`` 를 붙인다(프롬프트의 ``@`` 무력화는 :class:`WarmSession`).
+    """
+    if untrusted_input and permission_mode == "bypassPermissions":
+        permission_mode = "default"
     cmd = [binary, *_BASE_FLAGS, "--permission-mode", permission_mode]
+    if untrusted_input:
+        if restricted_supported(binary):
+            cmd.append("--restricted")
     if lean:
         cmd += list(_LEAN_FLAGS)
+    elif untrusted_input:
+        # --restricted 아래서도 빌트인 Read 가 작업 폴더 파일을 읽는다.
+        cmd += ["--tools", ""]
     if model:
         cmd += ["--model", model]
     if append_system_prompt:
@@ -140,8 +154,11 @@ class WarmSession:
                  cwd: str | None = None,
                  env: dict | None = None,
                  turn_timeout: float = 300.0,
-                 stream_limit: int = _DEFAULT_STREAM_LIMIT):
+                 stream_limit: int = _DEFAULT_STREAM_LIMIT,
+                 untrusted_input: bool = False):
         self._cmd = cmd
+        # 외부 글의 @경로 첨부를 막는다 — 보내는 글은 무력화, 답은 되돌린다.
+        self._untrusted_input = untrusted_input
         self._cwd = cwd
         self._env = env
         self._turn_timeout = turn_timeout
@@ -274,6 +291,8 @@ class WarmSession:
             if proc is None or proc.stdin is None or proc.stdout is None:
                 raise WarmSessionError("상주 세션 파이프가 없다")
 
+            if self._untrusted_input:
+                prompt = neutralize_at(prompt)
             payload = json.dumps(
                 {"type": "user", "message": {"role": "user", "content": prompt}},
                 ensure_ascii=False)
@@ -379,12 +398,18 @@ class WarmSession:
         try:
             async for evt in self.stream_events(prompt, timeout=timeout):
                 async for chunk in provider._dispatch_stream_event(evt, state):
+                    if self._untrusted_input and chunk.content and \
+                            chunk.type in ("text", "thinking"):
+                        chunk.content = restore_at(chunk.content)
                     yield chunk
         except WarmSessionError as exc:
             yield StreamChunk(type="error", content=str(exc),
                               data={"provider": "claude", "warm": True})
             return
-        yield StreamChunk(type="done", content="".join(state.text_parts),
+        done_text = "".join(state.text_parts)
+        if self._untrusted_input:
+            done_text = restore_at(done_text)
+        yield StreamChunk(type="done", content=done_text,
                           session_id=self._session_id, usage=state.final_usage)
 
     async def send(self, prompt: str, *, timeout: float | None = None) -> str:
@@ -402,7 +427,8 @@ class WarmSession:
                 for blk in (evt.get("message") or {}).get("content") or []:
                     if blk.get("type") == "text":
                         parts.append(blk.get("text", ""))
-        return "".join(parts).strip()
+        text = "".join(parts).strip()
+        return restore_at(text) if self._untrusted_input else text
 
 
 async def open_warm(*, lean: bool = True,
@@ -415,7 +441,8 @@ async def open_warm(*, lean: bool = True,
                     auth_profile: AuthProfile | None = None,
                     binary: str | None = None,
                     turn_timeout: float = 300.0,
-                    stream_limit: int = _DEFAULT_STREAM_LIMIT) -> WarmSession:
+                    stream_limit: int = _DEFAULT_STREAM_LIMIT,
+                    untrusted_input: bool = False) -> WarmSession:
     """상주 모드로 claude 를 열고 :class:`WarmSession` 을 돌려준다.
 
     프로세스는 첫 질의에서 뜬다 — 부팅 비용은 그 턴에 붙고, 이후 질의는 턴 처리
@@ -434,6 +461,11 @@ async def open_warm(*, lean: bool = True,
         stream_limit: stdout 이벤트 한 줄의 최대 바이트(기본 8MiB). 이벤트는
             한 줄에 하나고 assistant 이벤트는 응답 전문을 담으므로, 이 값이
             응답 길이의 실질 상한이다(issue #54). 넘으면 WarmSessionError.
+        untrusted_input: 외부 글을 보내는 서비스용. 보내는 글의 ``@`` 를 전각
+            ``＠`` 로 바꿔 CLI 의 ``@경로`` 파일 첨부를 막고, CLI 가 지원하면
+            ``--restricted`` 를 붙이며, ``bypassPermissions`` 는 ``default`` 로
+            내린다. ``lean=False`` 여도 빌트인 툴은 끈다(``--tools ""``). 답의 ``＠`` 는 ``@`` 로 되돌린다. :meth:`WarmSession.stream_events`
+            의 원본 이벤트는 되돌리지 않는다. 기본 False.
 
     Raises:
         WarmSessionError: claude CLI 를 찾지 못하면.
@@ -450,9 +482,11 @@ async def open_warm(*, lean: bool = True,
     resolved = binary or _find_claude()
     if not resolved:
         raise WarmSessionError("claude CLI not found on PATH")
+    if untrusted_input:
+        await asyncio.to_thread(restricted_supported, resolved)
     cmd = build_warm_cmd(
         binary=resolved, lean=lean, permission_mode=permission_mode,
         model=model, append_system_prompt=append_system_prompt,
-        resume_session_id=resume_session_id)
+        resume_session_id=resume_session_id, untrusted_input=untrusted_input)
     return WarmSession(cmd=cmd, cwd=cwd, env=env, turn_timeout=turn_timeout,
-                       stream_limit=stream_limit)
+                       stream_limit=stream_limit, untrusted_input=untrusted_input)

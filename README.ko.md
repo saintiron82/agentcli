@@ -129,7 +129,7 @@ Claude Code 2.1.x 대상 E2E로 검증.
 pip install agentcli-py
 
 # 그 전에는 공개 GitHub 저장소에서 직접 설치:
-pip install "agentcli-py @ git+https://github.com/saintiron82/agentcli.git@v0.7.6"
+pip install "agentcli-py @ git+https://github.com/saintiron82/agentcli.git@v0.7.7"
 
 # 로컬 개발:
 pip install -e /path/to/agentcli
@@ -231,6 +231,48 @@ registry.register(KiroProvider(
     trust_tools=["Read", "Grep"],
 ))
 ```
+
+### 신뢰할 수 없는 입력 (claude, v0.7.7)
+
+Claude Code는 프롬프트에 `@경로`가 있으면 **모델이 돌기 전에** 그 파일 내용을
+붙입니다. 도구를 모두 끄거나(`--tools ""`) `--safe-mode`를 켜도 마찬가지입니다
+(Claude Code 2.1.356에서 확인). agentcli는 받은 글을 그대로 넘기므로, 외부 글(웹
+사용자, 메일, 문서)을 Claude에 넣는 서비스에서는 그 글로 서버 파일을 읽을 수
+있습니다. 예: `@/etc/passwd`, `@"C:\공백 있는 경로\secret.txt"`, 작업 폴더의
+`@notes.txt`.
+
+이런 서비스에서는 `untrusted_input`을 켭니다. 기본값은 꺼짐이라 로컬 개발에서는
+`@파일` 첨부가 그대로 동작합니다.
+
+```python
+provider = ClaudeProvider(untrusted_input=True)          # 생성자 기본값
+client.chat(text, provider="claude",
+            provider_options={"untrusted_input": True})   # 또는 호출 단위
+session = await open_warm(untrusted_input=True)           # 상주 세션
+```
+
+켜면 이렇게 동작합니다.
+
+- 프롬프트의 모든 `@`를 전각 `＠`(U+FF20)로 바꿉니다. 프롬프트에 직렬화되는
+  호스트 주입 이력도 포함됩니다. CLI는 아무것도 붙이지 않습니다. 이것이 주
+  방어이고 CLI 버전과 상관없이 동작합니다.
+- 설치된 CLI의 `--help`에 `--restricted`가 있으면 붙입니다. 구버전 CLI에는
+  경고를 남기고 치환만 적용합니다.
+- 빌트인 도구는 `allowed_tools`에 적은 것만 남기고, 없으면 `--tools ""`로 모두
+  끕니다. `--restricted`만으로는 `Read` 도구가 작업 폴더 파일을 읽었습니다
+  (2.1.356에서 확인). `allowed_tools`에 적은 MCP 도구는 유지합니다.
+- 기본값 `bypassPermissions`는 `default`로 내립니다. `--restricted`가 bypass를
+  거부하기 때문입니다. 옵션과 함께 `permission_mode="bypassPermissions"`를
+  직접 넘기면 `ValueError`가 납니다.
+- 답변의 `＠`는 `@`로 되돌려 메일 주소가 정상으로 보이게 합니다(`text`,
+  `thinking`, `done` 청크, `LLMResponse.content`, 상주 세션 `send`/`stream`.
+  상주 세션 `stream_events`의 원본 이벤트는 그대로 둡니다).
+- system 프롬프트와 `AgentProfile` 지시문은 호스트가 쓴 글로 보고 바꾸지
+  않습니다.
+- 이 옵션은 Claude만 지원합니다. 다른 provider에 넘기면 오류가 나고, fallback도
+  이 옵션이 없는 provider로 넘어가지 않습니다. `codex exec`(0.167.2)에서는
+  `@경로` 첨부가 없었지만, 도구와 MCP 서버로 파일을 읽을 수 있으니 따로 좁혀야
+  합니다. Copilot과 Kiro는 확인하지 못했습니다.
 
 ### 호출 시점 provider 옵션 (MCP & 권한)
 
@@ -752,9 +794,9 @@ pytest
 
 ## 릴리즈
 
-- 현재 릴리즈: `0.7.6` — 보안 보강, 서비스 인증 분리, 세션·스트림 수명 및 CLI 실패 응답 수정 (#81/#82)
-- 이전 릴리즈: `0.7.5` — 계정 한도 조회, 구조화 출력, 최신 Codex CLI 호환성
-- 릴리즈 노트: [docs/releases/v0.7.6.ko.md](docs/releases/v0.7.6.ko.md)
+- 현재 릴리즈: `0.7.7` — Claude `untrusted_input`: 외부 글의 `@경로` 파일 첨부 차단
+- 이전 릴리즈: `0.7.6` — 보안 보강, 서비스 인증 분리, 세션·스트림 수명 및 CLI 실패 응답 수정 (#81/#82)
+- 릴리즈 노트: [docs/releases/v0.7.7.ko.md](docs/releases/v0.7.7.ko.md) / [v0.7.6](docs/releases/v0.7.6.ko.md)
 - 보안 수정: [docs/security-hardening.ko.md](docs/security-hardening.ko.md) / [docs/security-hardening.md](docs/security-hardening.md)
 - 운영 지침: [docs/operations.ko.md](docs/operations.ko.md) / [docs/operations.md](docs/operations.md)
 - 릴리즈 절차: [docs/release.ko.md](docs/release.ko.md)
